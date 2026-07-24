@@ -3,10 +3,14 @@
 // Phase 6: M-Pesa STK Push + callback reconciliation.
 //
 // Invoked internally by fn_dispatch_stk_push() (migration
-// 20260722000014) via pg_net immediately after a row is inserted into
-// public.mpesa_stk_requests. Not meant to be called from the
-// frontend — the request must carry the service_role key as its
-// Bearer token, same convention as send-transaction-sms.
+// 20260722000014, updated by 20260724000001) via pg_net immediately
+// after a row is inserted into public.mpesa_stk_requests. Not meant
+// to be called from the frontend — the request must carry the
+// dedicated dispatch secret in the x-internal-secret header (see
+// STK_DISPATCH_SECRET below). Deliberately not the service_role key:
+// that key authorizes everything, so scoping this internal call to
+// its own secret keeps blast radius small and avoids silent breakage
+// on key rotation.
 //
 // Responsibilities:
 //   1. Re-read the pending request (never trust a client- or
@@ -22,6 +26,10 @@
 //      the member never even saw a PIN prompt.
 //
 // Required secrets (`supabase secrets set ...`):
+//   STK_DISPATCH_SECRET     — shared secret authorizing the trigger's
+//                              call to this function (x-internal-secret
+//                              header). Must match
+//                              private.app_settings.stk_dispatch_secret.
 //   DARAJA_CONSUMER_KEY     — Daraja app consumer key
 //   DARAJA_CONSUMER_SECRET  — Daraja app consumer secret
 //   DARAJA_SHORTCODE        — Business/Paybill short code
@@ -31,9 +39,11 @@
 //                              since Daraja can't send a Bearer token
 //   DARAJA_ENV              — "production" (default) or "sandbox"
 // Provided automatically in the Edge Function runtime:
-//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
+//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY — used only for the
+//   internal Supabase client below, not for authorizing this request.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { timingSafeEqual } from "https://deno.land/std@0.224.0/crypto/timing_safe_equal.ts";
 
 interface DispatchPayload {
   stk_request_id: string;
@@ -48,12 +58,14 @@ interface StkRequestRow {
 }
 
 Deno.serve(async (req: Request) => {
-  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  const providedKey = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const dispatchSecret = (Deno.env.get("STK_DISPATCH_SECRET") ?? "").trim();
+  const providedSecret = (req.headers.get("x-internal-secret") ?? "").trim();
 
-  if (!serviceRoleKey || providedKey !== serviceRoleKey) {
+  if (!dispatchSecret || !safeCompare(providedSecret, dispatchSecret)) {
     return json({ error: "Unauthorized" }, 401);
   }
+
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
   let payload: DispatchPayload;
   try {
@@ -194,6 +206,14 @@ function formatDarajaTimestamp(date: Date): string {
     `${nairobi.getUTCFullYear()}${pad(nairobi.getUTCMonth() + 1)}${pad(nairobi.getUTCDate())}` +
     `${pad(nairobi.getUTCHours())}${pad(nairobi.getUTCMinutes())}${pad(nairobi.getUTCSeconds())}`
   );
+}
+
+/** Constant-time string comparison — avoids leaking secret length/content via response timing. */
+function safeCompare(a: string, b: string): boolean {
+  const aBytes = new TextEncoder().encode(a);
+  const bBytes = new TextEncoder().encode(b);
+  if (aBytes.length !== bBytes.length) return false;
+  return timingSafeEqual(aBytes, bBytes);
 }
 
 function json(body: unknown, status = 200): Response {
