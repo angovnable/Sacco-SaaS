@@ -1,0 +1,33 @@
+project_id = "sacco-saas"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 15
+
+[studio]
+enabled = true
+port = 54323
+
+[auth]
+enabled = true
+site_url = "http://localhost:5173"
+additional_redirect_urls = ["http://localhost:5173"]
+jwt_expiry = 3600
+enable_signup = true
+
+[auth.email]
+enable_confirmations = false
+
+[functions.mpesa-stk-callback]
+# Daraja calls this directly and cannot send a Supabase JWT — the
+# function checks its own ?key= shared secret instead (see the
+# function's header comment). Without this, Supabase's platform-level
+# JWT check would reject every callback before the function ever runs.
+verify_jwt = false
